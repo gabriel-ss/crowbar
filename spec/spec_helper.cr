@@ -95,7 +95,7 @@ class LambdaTestServer
 
   delegate listen, close, to: @server
 
-  private def self.test_invocation(test_server : self, &)
+  def self.run(test_server : self, &)
     ENV["AWS_LAMBDA_RUNTIME_API"] = "127.0.0.1:#{PORT}"
     spawn { test_server.listen }
 
@@ -113,7 +113,7 @@ class LambdaTestServer
     &response_expectation : HTTP::Server::Context ->
   ) forall T, U
     test_server = self.new(event_body) { |context| response_expectation.call context }
-    self.test_invocation(test_server) { Crowbar.handle_events with: test_handler }
+    run(test_server) { Crowbar.handle_events with: test_handler }
   end
 
   def self.test_invocation(
@@ -156,7 +156,7 @@ class LambdaTestServer
       response_expectation.call context
     end
 
-    self.test_invocation(test_server) { Crowbar.handle_events with: handler, using: adapter }
+    run(test_server) { Crowbar.handle_events with: handler, using: adapter }
   end
 
   class ErrorHandler

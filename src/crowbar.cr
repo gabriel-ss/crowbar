@@ -3,37 +3,47 @@ require "http/client"
 require "json"
 require "base64"
 require "./context"
+require "./layer"
 require "./http/cookie"
 require "./http/server_response"
-
-private macro handle_event(event_type, invocation, context, output_io = nil)
-{% if event_type.resolve <= Bytes %}
-  yield {{invocation}}.body_io.getb_to_end, {{context}} {% if output_io %},{{output_io}}{% end %}
-{% elsif event_type.resolve <= String %}
-  yield {{invocation}}.body_io.gets_to_end, {{context}} {% if output_io %},{{output_io}}{% end %}
-{% elsif event_type.resolve <= IO %}
-  yield {{invocation}}.body_io, {{context}} {% if output_io %},{{output_io}}{% end %}
-{% else %}
-  yield {{event_type}}.from_json({{invocation}}.body_io), {{context}} {% if output_io %},{{output_io}}{% end %}
-{% end %}
-end
-
-private macro handle_invocation_body(event_type, invocation)
-{% unless event_type.resolve <= Bytes || event_type.resolve <= String %}
-  {{invocation}}.body_io.skip_to_end
-{% end %}
-end
 
 module Crowbar
   private alias PrimitiveResponse = IO | Bytes | String | Nil
 
   private class_getter log_output : IO = STDERR
 
-  def self.handle_events(with handler : Proc(T, Context, U)) forall T, U
-    handle_events(of_type: T) { |event, context| handler.call(event, context) }
+  def self.handle_events(with handler : Proc(T, Context, U), layers : Tuple(*L) = Tuple.new) forall T, U, L
+    handle_events(of_type: T, layers: layers) { |event, context| handler.call(event, context) }
   end
 
-  def self.handle_events(of_type event_type : T.class, &handler : T, Context -> U) forall T, U
+  def self.handle_events(of_type event_type : T.class, layers : Tuple(*L) = Tuple.new, &handler : T, Context -> U) forall T, U, L
+    process_events(event_type, T, layers) { |event, context| yield event, context }
+  end
+
+  def self.handle_events(with handler : Proc(T, Context, U, Nil), layers : Tuple(*L) = Tuple.new) forall T, U, L
+    handle_events(of_type: T, writing_to: U, layers: layers) { |event, context, response_io| handler.call(event, context, response_io) }
+  end
+
+  def self.handle_events(of_type event_type : T.class, writing_to response_io_type : U.class, layers : Tuple(*L) = Tuple.new, &handler : T, Context, U ->) forall T, U, L
+    stream_events(event_type, T, U, layers) { |event, context, response_io| yield event, context, response_io }
+  end
+
+  # Nests the block in every layer, the first one outermost, each given `outcome`
+  # by its `yield`. It is all resolved while compiling: without layers, only the
+  # block is left.
+  private macro within(layers, count, context, event, outcome, &block)
+    {% for index in 0...count %}
+      {{layers}}[{{index}}].call({{context}}, {{event}}) do
+    {% end %}
+    {{block.body}}
+    {% for index in 0...count %}
+      {{outcome}}
+      end
+    {% end %}
+  end
+
+  # `source` is what knows how to read the event: its own type, or an HTTP adapter.
+  protected def self.process_events(source, event_type : E.class, layers : Tuple(*L), &handler : E, Context -> U) forall E, U, L
     host, _, port = ENV["AWS_LAMBDA_RUNTIME_API"].rpartition(':')
     client = HTTP::Client.new(host, port)
 
@@ -43,38 +53,54 @@ module Crowbar
 
         ENV["_X_AMZN_TRACE_ID"] = invocation.headers["Lambda-Runtime-Trace-Id"]?
         context = Context.new(invocation)
+        response = failure = nil
+        answering = false
 
         begin
+          event = read_event(source, invocation.body_io)
+
           {% begin %}
-          begin
-            result = handle_event({{T}}, invocation, context)
-          ensure
-            handle_invocation_body({{T}}, invocation)
-          end
+            within(layers, {{L.size}}, context, event, failure) do
+              refuse_second_answer context if answering
+              answering = true
+
+              response = begin
+                begin
+                  result = yield event, context
+                ensure
+                  invocation.body_io.skip_to_end
+                end
+
+                client.post(
+                  "/2018-06-01/runtime/invocation/#{context.aws_request_id}/response",
+                  body: {% if U <= PrimitiveResponse %} result {% else %} result.to_json {% end %}
+                )
+              rescue ex
+                failure = ex
+                ex.inspect_with_backtrace log_output
+                post_error client, context, ex
+              end
+            end
           {% end %}
 
-          response = client.post(
-            "/2018-06-01/runtime/invocation/#{context.aws_request_id}/response",
-            body: {% if U.resolve <= PrimitiveResponse %} result {% else %} result.to_json {% end %}
-          )
+          raise "No answer to invocation '#{context.aws_request_id}': a layer did not yield" unless answering
         rescue ex
+          raise ex if answering && response.nil? # The answer itself could not be sent.
           ex.inspect_with_backtrace log_output
-          response = client.post(
-            "/2018-06-01/runtime/invocation/#{context.aws_request_id}/error",
-            body: {errorMessage: ex.message, errorType: ex.class.name, stackTrace: ex.backtrace}.to_json
-          )
+
+          unless answering
+            invocation.body_io.skip_to_end
+            response = post_error client, context, ex
+          end
         end
 
-        raise "Unexpected response when responding request '#{context.aws_request_id}': #{response.body}" if response.status_code != 202
+        check_response context, response
       end
     end
   end
 
-  def self.handle_events(with handler : Proc(T, Context, U, Nil)) forall T, U
-    handle_events(of_type: T, writing_to: U) { |event, context, response_io| handler.call(event, context, response_io) }
-  end
-
-  def self.handle_events(of_type event_type : T.class, writing_to response_io_type : U.class, &handler : T, Context, U ->) forall T, U
+  # The same, for a handler that writes its answer as it goes.
+  protected def self.stream_events(source, event_type : E.class, response_io_type : U.class, layers : Tuple(*L), &handler : E, Context, U ->) forall E, U, L
     host, _, port = ENV["AWS_LAMBDA_RUNTIME_API"].rpartition(':')
     hostname = URI.unwrap_ipv6(host)
     client = HTTP::Client.new(host, port)
@@ -85,27 +111,82 @@ module Crowbar
 
         ENV["_X_AMZN_TRACE_ID"] = invocation.headers["Lambda-Runtime-Trace-Id"]?
         context = Context.new(invocation)
+        response = failure = nil
+        answering = false
 
         response_io = U.new(hostname, port, context.aws_request_id)
 
-        {% begin %}
-          begin
-            handle_event({{T}}, invocation, context, response_io)
-            response_io.write_termination
-          rescue ex
-            ex.inspect_with_backtrace log_output
+        begin
+          event = read_event(source, invocation.body_io)
+
+          {% begin %}
+            within(layers, {{L.size}}, context, event, failure) do
+              refuse_second_answer context if answering
+              answering = true
+
+              begin
+                yield event, context, response_io
+                response_io.write_termination
+              rescue ex
+                failure = ex
+                ex.inspect_with_backtrace log_output
+                response_io.write_exception ex
+              ensure
+                invocation.body_io.skip_to_end
+              end
+
+              response = response_io.read_response
+            end
+          {% end %}
+
+          raise "No answer to invocation '#{context.aws_request_id}': a layer did not yield" unless answering
+        rescue ex
+          raise ex if answering && response.nil? # The answer itself could not be sent.
+          ex.inspect_with_backtrace log_output
+
+          unless answering
+            invocation.body_io.skip_to_end
             response_io.write_exception ex
-          ensure
-            handle_invocation_body({{T}}, invocation)
+            response = response_io.read_response
           end
-        {% end %}
+        end
 
-        response = response_io.read_response
         response_io.close_socket
-
-        raise "Unexpected response when responding request '#{context.aws_request_id}': #{response.body}" if response.status_code != 202
+        check_response context, response
       end
     end
+  end
+
+  private def self.read_event(type : Bytes.class, io : IO) : Bytes
+    io.getb_to_end
+  end
+
+  private def self.read_event(type : String.class, io : IO) : String
+    io.gets_to_end
+  end
+
+  private def self.read_event(type : IO.class, io : IO) : IO
+    io
+  end
+
+  private def self.read_event(type : T.class, io : IO) : T forall T
+    T.from_json(io)
+  end
+
+  private def self.refuse_second_answer(context : Context) : NoReturn
+    raise "Invocation '#{context.aws_request_id}' was already answered: a layer yielded twice"
+  end
+
+  private def self.post_error(client : HTTP::Client, context : Context, ex : Exception) : HTTP::Client::Response
+    client.post(
+      "/2018-06-01/runtime/invocation/#{context.aws_request_id}/error",
+      body: {errorMessage: ex.message, errorType: ex.class.name, stackTrace: ex.backtrace}.to_json
+    )
+  end
+
+  private def self.check_response(context : Context, response : HTTP::Client::Response?) : Nil
+    return if response && response.status_code == 202
+    raise "Unexpected response when responding request '#{context.aws_request_id}': #{response.try(&.body)}"
   end
 
   private abstract class BaseResponseIO < IO

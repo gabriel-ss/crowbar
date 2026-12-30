@@ -240,6 +240,45 @@ Crowbar.handle_events with: server, using: Crowbar::LambdaURLAdapter
 Note that the HTTP adapter layer must be explicitly included with `require "crowbar/http"`. The available `APIGatewayV1Adapter`, `APIGatewayV2Adapter`, `ApplicationLoadBalancerAdapter`, `LambdaURLAdapter` and
 `LambdaURLStreamingAdapter`. For `APIGatewayV1Adapter` and `ApplicationLoadBalancerAdapter`, multi-value header can be enabled by setting the `multi_value_headers` property of the adapter to `true`. Be sure to also make the [corresponding configuration](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/lambda-functions.html#multi-value-headers) in AWS.
 
+### Layers
+
+To run something around every invocation, pass a tuple of layers to `handle_events`. A layer includes `Crowbar::Layer` and defines `call`, where `yield` runs the handler and sends its answer:
+
+```crystal
+class Timing
+  include Crowbar::Layer
+
+  def call(context : Crowbar::Context, event : T, &) : Nil forall T
+    started_at = Time.instant
+    failure = yield
+    puts "#{context.aws_request_id} #{failure ? "failed" : "done"} after #{Time.instant - started_at}"
+  end
+end
+
+Crowbar.handle_events of_type: Event, layers: {Timing.new} do |event, context|
+  # ...
+end
+```
+
+What comes after `yield` runs once the answer has been sent, and before the next event is asked for, which is when Lambda freezes the function. That makes it the place for work the caller shouldn't wait for, such as sending metrics or traces. The time it takes is still billed, and counts towards the function's timeout.
+
+The first layer of the tuple is the outermost. `yield` returns the exception raised by the handler, or `nil`; it is reported to Lambda either way, and never raised in the layers.
+
+Since the type of the event is known, a layer can handle only some events, or each in its own way. Any other event goes straight through it:
+
+```crystal
+class BatchSize
+  include Crowbar::Layer
+
+  def call(context : Crowbar::Context, event : AWSLambdaEvents::SQS::Event, &) : Nil
+    puts "#{event.records.size} messages"
+    yield
+  end
+end
+```
+
+With the web server adapter the event is the `HTTP::Request`. Layers are resolved at compile time and inlined around the handler, so a function without them pays nothing.
+
 ### Building and Deploying
 
 Building a Crystal project in a way to make it compatible with the AWS custom lambda runtimes poses some challenges. To streamline the process, Crowbar includes a CLI tool that leverages docker to generate a bundle, ready to be deployed to AWS. For a simple project, a production build can be generated with:
